@@ -16,11 +16,13 @@ from .state import DrillError, LinkName, state
 
 app = FastAPI(
     title="园区 IPv6 双上联切换演练（单网段）",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "录入旧线/新线两条上联的 /64 前缀、租约截止与链路状态，"
         "从旧线正常通告开始；支持推进虚拟时间、续租、改链路状态、执行切换，"
         "并查询当前 RA 通告前缀/寿命与指定源地址的出口选路。"
+        "批量入口 POST /status/batch 一次核对 1～256 个源地址的出口，"
+        "整批共用开始处理时的一份演练状态快照。"
     ),
 )
 
@@ -42,6 +44,19 @@ class RenewRequest(BaseModel):
 
 class LinkStateRequest(BaseModel):
     online: bool = Field(..., description="true=在线，false=离线")
+
+
+class BatchStatusRequest(BaseModel):
+    sources: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=256,
+        description=(
+            "要核对出口的源地址字符串列表（1～256 个）；按输入顺序逐条返回，"
+            "重复地址照样列出，无效地址单独在该条上报错"
+        ),
+        examples=[["2001:db8:1::1234", "2001:db8:2::abcd", "2001:db8:1::1234"]],
+    )
 
 
 @app.exception_handler(DrillError)
@@ -118,6 +133,35 @@ def status(
         route = state.route_source(source)
         payload["source_route"] = route.__dict__
     return payload
+
+
+@app.post(
+    "/status/batch",
+    tags=["查询"],
+    summary="批量核对一组源地址的出口（整批共用一份演练状态快照）",
+)
+def status_batch(req: BatchStatusRequest) -> dict:
+    result = state.route_sources_batch(req.sources)
+    return {
+        "now": result.now,
+        "switched": result.switched,
+        "initialized": True,
+        "advertised_prefixes": result.advertised_prefixes,
+        "links": {name: snap.__dict__ for name, snap in result.links.items()},
+        "total": len(result.results),
+        "results": [
+            {
+                "source": item.source,
+                "ok": item.ok,
+                **(
+                    {"route": item.route.__dict__}
+                    if item.ok and item.route is not None
+                    else {"error": item.error, "message": item.message}
+                ),
+            }
+            for item in result.results
+        ],
+    }
 
 
 @app.post("/reset", tags=["初始化"], summary="清空演练状态")

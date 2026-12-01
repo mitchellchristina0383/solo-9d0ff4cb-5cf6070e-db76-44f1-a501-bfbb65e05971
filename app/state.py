@@ -45,6 +45,17 @@ def _parse_prefix(prefix: str) -> str:
     return str(net)
 
 
+def _parse_source_address(source: str) -> ipaddress.IPv6Address:
+    """校验一个 IPv6 源地址字符串，返回解析后的地址对象。"""
+    try:
+        addr = ipaddress.ip_address(source)
+    except ValueError as exc:
+        raise DrillError("invalid_address", f"非法 IPv6 源地址: {source!r}") from exc
+    if addr.version != 6:
+        raise DrillError("invalid_address", f"仅支持 IPv6 源地址: {source!r}")
+    return addr  # type: ignore[return-value]
+
+
 @dataclass
 class Link:
     """一条上联的内部状态。"""
@@ -138,6 +149,43 @@ class SourceRoute:
     reachable: bool
     reason: Optional[str]
     detail: str
+
+
+@dataclass(frozen=True)
+class _RoutingView:
+    """某一虚拟时刻的选路视图（批量查询共用一份）。
+
+    视图采集后，即使其他请求推进时间或续租，本批的通告与选路仍以
+    采集时刻的演练状态为准。各上联前缀在构建视图时各只解析一次。
+    """
+
+    now: float
+    networks: dict[LinkName, ipaddress.IPv6Network]
+    online: dict[LinkName, bool]
+    expired: dict[LinkName, bool]
+    prefixes: dict[LinkName, str]
+
+
+@dataclass
+class BatchRouteItem:
+    """批量选路中单个地址的结果：ok=True 时给出选路，否则给出该条的错误。"""
+
+    source: str
+    ok: bool
+    route: Optional[SourceRoute] = None
+    error: Optional[str] = None
+    message: Optional[str] = None
+
+
+@dataclass
+class BatchRouteResult:
+    """一批源地址的选路结果，附带该批共用的演练状态快照。"""
+
+    now: float
+    switched: bool
+    advertised_prefixes: list[dict]
+    links: dict[LinkName, LinkSnapshot]
+    results: list[BatchRouteItem]
 
 
 @dataclass
@@ -312,54 +360,107 @@ class DrillState:
                 for name in LINK_NAMES
             }
 
-    def route_source(self, source: str) -> SourceRoute:
-        """源地址选路：只走自己所属前缀的上联；离线或前缀过期即不可达。"""
-        try:
-            addr = ipaddress.ip_address(source)
-        except ValueError as exc:
-            raise DrillError("invalid_address", f"非法 IPv6 源地址: {source!r}") from exc
-        if addr.version != 6:
-            raise DrillError("invalid_address", f"仅支持 IPv6 源地址: {source!r}")
-        with self._lock:
-            self._require_initialized()
-            matched: Optional[tuple[LinkName, Link]] = None
-            for name in LINK_NAMES:
-                link = self.links[name]
-                if addr in link.network():
-                    matched = (name, link)
-                    break
-            if matched is None:
-                return SourceRoute(
-                    source=str(addr),
-                    uplink=None,
-                    reachable=False,
-                    reason="no_matching_prefix",
-                    detail="该源地址不属于任一已录入的 /64 前缀，无对应上联",
-                )
-            name, link = matched
-            if not link.online:
-                return SourceRoute(
-                    source=str(addr),
-                    uplink=name,
-                    reachable=False,
-                    reason="uplink_offline",
-                    detail=f"源地址属于 {name} 上联 {link.prefix}，但该上联当前离线",
-                )
-            if link.is_expired(self.now):
-                return SourceRoute(
-                    source=str(addr),
-                    uplink=name,
-                    reachable=False,
-                    reason="prefix_expired",
-                    detail=f"源地址属于 {name} 上联 {link.prefix}，但该前缀已过期撤下",
-                )
+    def _routing_view_locked(self) -> _RoutingView:
+        """采集当前选路视图（调用方须已持有 ``_lock``）。
+
+        各上联前缀在此解析为网络对象，同一视图内每条前缀只解析一次。
+        """
+        now = self.now
+        return _RoutingView(
+            now=now,
+            networks={name: link.network() for name, link in self.links.items()},
+            online={name: link.online for name, link in self.links.items()},
+            expired={name: link.is_expired(now) for name, link in self.links.items()},
+            prefixes={name: link.prefix for name, link in self.links.items()},
+        )
+
+    @staticmethod
+    def _route_from_view(addr: ipaddress.IPv6Address, view: _RoutingView) -> SourceRoute:
+        """在一份固定的选路视图上按既有规则选路（单地址与批量共用）。"""
+        matched: Optional[LinkName] = None
+        for name in LINK_NAMES:
+            if addr in view.networks[name]:
+                matched = name
+                break
+        if matched is None:
             return SourceRoute(
                 source=str(addr),
-                uplink=name,
-                reachable=True,
-                reason=None,
-                detail=f"经 {name} 上联 {link.prefix} 转发",
+                uplink=None,
+                reachable=False,
+                reason="no_matching_prefix",
+                detail="该源地址不属于任一已录入的 /64 前缀，无对应上联",
             )
+        if not view.online[matched]:
+            return SourceRoute(
+                source=str(addr),
+                uplink=matched,
+                reachable=False,
+                reason="uplink_offline",
+                detail=f"源地址属于 {matched} 上联 {view.prefixes[matched]}，但该上联当前离线",
+            )
+        if view.expired[matched]:
+            return SourceRoute(
+                source=str(addr),
+                uplink=matched,
+                reachable=False,
+                reason="prefix_expired",
+                detail=f"源地址属于 {matched} 上联 {view.prefixes[matched]}，但该前缀已过期撤下",
+            )
+        return SourceRoute(
+            source=str(addr),
+            uplink=matched,
+            reachable=True,
+            reason=None,
+            detail=f"经 {matched} 上联 {view.prefixes[matched]} 转发",
+        )
+
+    def route_source(self, source: str) -> SourceRoute:
+        """源地址选路：只走自己所属前缀的上联；离线或前缀过期即不可达。"""
+        addr = _parse_source_address(source)
+        with self._lock:
+            self._require_initialized()
+            view = self._routing_view_locked()
+        return self._route_from_view(addr, view)
+
+    def route_sources_batch(self, sources: list[str]) -> BatchRouteResult:
+        """批量源地址选路：整批共用开始处理这批地址时的一份演练状态快照。
+
+        * 快照（虚拟时刻、通告、链路状态、各上联前缀的解析结果）在锁内一次采集，
+          各上联前缀每批最多解析一次；
+        * 逐地址选路在锁外进行：期间其他请求仍可推进时间或续租，
+          但本批的通告与选路不受其影响；
+        * 按输入顺序逐条返回，重复地址照样列出；无效地址不中断整批，
+          单独在该条上报错。
+        """
+        with self._lock:
+            self._require_initialized()
+            view = self._routing_view_locked()
+            switched = self.switched
+            advertised = self.advertised_prefixes()
+            link_snaps = self.link_snapshots()
+        results: list[BatchRouteItem] = []
+        for raw in sources:
+            try:
+                addr = _parse_source_address(raw)
+            except DrillError as exc:
+                results.append(
+                    BatchRouteItem(
+                        source=raw, ok=False, error=exc.reason, message=exc.message
+                    )
+                )
+                continue
+            results.append(
+                BatchRouteItem(
+                    source=raw, ok=True, route=self._route_from_view(addr, view)
+                )
+            )
+        return BatchRouteResult(
+            now=view.now,
+            switched=switched,
+            advertised_prefixes=advertised,
+            links=link_snaps,
+            results=results,
+        )
 
 
 # 进程内单例（演练为单实例内存态；uvicorn 单 worker 部署）

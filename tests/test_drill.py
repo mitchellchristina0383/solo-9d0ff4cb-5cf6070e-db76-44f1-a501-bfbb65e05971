@@ -6,8 +6,11 @@
 3. 切换成功后新前缀首选、旧前缀首选寿命归零，续租只延长有效期；
 4. 旧线续租后掉线：续租生效，掉线后取消首选且旧源地址不可达；
 5. 前缀到期撤下通告、源地址选路不可达；
-6. 源地址只走自己的上联。
+6. 源地址只走自己的上联；
+7. 批量状态查询：顺序/重复/无效地址、批量大小限制、批内快照一致性。
 """
+
+import threading
 
 from fastapi.testclient import TestClient
 
@@ -239,3 +242,113 @@ def test_09_lifetimes_count_down_with_virtual_clock():
     assert data["now"] == 1234
     assert data["links"]["old"]["valid_lifetime"] == 3600 - 1234
     assert data["links"]["new"]["valid_lifetime"] == 7200 - 1234
+
+
+def test_10_batch_status_order_duplicates_and_invalid_entries():
+    """批量查询：按输入顺序返回，重复地址照样列出，无效地址单独报错。"""
+    setup()
+    sources = [OLD_ADDR, NEW_ADDR, OLD_ADDR, "not-an-ip", "1.2.3.4", FOREIGN_ADDR]
+    r = client.post("/status/batch", json={"sources": sources})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["initialized"] is True and data["now"] == 0
+    assert data["total"] == len(sources)
+    # 通告与链路状态整批只回送一份
+    assert {p["uplink"] for p in data["advertised_prefixes"]} == {"old", "new"}
+    assert set(data["links"]) == {"old", "new"}
+    results = data["results"]
+    # 按输入顺序逐条返回
+    assert [item["source"] for item in results] == sources
+    # 重复地址照样逐条列出，选路结果一致
+    assert results[0]["ok"] is True
+    assert results[0]["route"]["uplink"] == "old"
+    assert results[0]["route"]["reachable"] is True
+    assert results[2]["ok"] is True and results[2]["route"] == results[0]["route"]
+    assert results[1]["ok"] is True and results[1]["route"]["uplink"] == "new"
+    # 无效地址单独报错，不影响整批其他条目
+    assert results[3]["ok"] is False and results[3]["error"] == "invalid_address"
+    assert "route" not in results[3]
+    assert results[4]["ok"] is False and results[4]["error"] == "invalid_address"
+    # 合法但不属于任一前缀：正常给出不可达原因
+    assert results[5]["ok"] is True
+    assert results[5]["route"]["reachable"] is False
+    assert results[5]["route"]["reason"] == "no_matching_prefix"
+
+
+def test_11_batch_size_limits_and_not_initialized():
+    """批量入口一次只接受 1～256 个地址；未初始化时按业务错误处理。"""
+    setup()
+    r = client.post("/status/batch", json={"sources": []})
+    assert r.status_code == 422
+    r = client.post("/status/batch", json={"sources": [OLD_ADDR] * 257})
+    assert r.status_code == 422
+    r = client.post("/status/batch", json={"sources": [OLD_ADDR] * 256})
+    assert r.status_code == 200 and r.json()["total"] == 256
+    r = client.post("/status/batch", json={"sources": [NEW_ADDR]})
+    assert r.status_code == 200 and r.json()["total"] == 1
+    client.post("/reset")
+    r = client.post("/status/batch", json={"sources": [OLD_ADDR]})
+    assert r.status_code == 409 and r.json()["error"] == "not_initialized"
+
+
+def test_12_batch_consistent_snapshot_when_lease_expired():
+    """批查时遇到租约到期：整批以开始处理这批地址时的演练状态为准。"""
+    setup(old_lease=100, new_lease=7200)
+    client.post("/time/advance", json={"seconds": 100})  # 旧前缀刚好到期
+    r = client.post("/status/batch", json={"sources": [OLD_ADDR, NEW_ADDR, OLD_ADDR]})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["now"] == 100
+    # 旧前缀已撤下，整批只看到新前缀通告
+    assert [p["uplink"] for p in data["advertised_prefixes"]] == ["new"]
+    # 同批内所有旧地址一致地报 prefix_expired
+    for item in (data["results"][0], data["results"][2]):
+        assert item["ok"] is True
+        assert item["route"]["reachable"] is False
+        assert item["route"]["reason"] == "prefix_expired"
+    assert data["results"][1]["route"]["reachable"] is True
+    # 批查之后其他请求照常：续租新线、推进时间
+    r = client.post("/links/new/renew", json={"seconds": 300})
+    assert r.status_code == 200
+    r = client.post("/time/advance", json={"seconds": 50})
+    assert r.status_code == 200
+    # 新的一批以新状态为准
+    data = client.post("/status/batch", json={"sources": [NEW_ADDR]}).json()
+    assert data["now"] == 150
+    assert data["links"]["new"]["valid_lifetime"] == 7200 + 300 - 150
+    assert data["results"][0]["route"]["reachable"] is True
+
+
+def test_13_batch_snapshot_isolated_from_concurrent_advance():
+    """批处理期间其他请求仍可快进/续租；本批结果内部自洽。"""
+    from app.state import state as drill_state
+
+    setup(old_lease=100, new_lease=7200)
+    sources = [OLD_ADDR, NEW_ADDR] * 128  # 256 条，拉满单批上限
+    outcome = {}
+
+    def run_batch():
+        outcome["result"] = drill_state.route_sources_batch(sources)
+
+    t = threading.Thread(target=run_batch)
+    t.start()
+    # 批处理进行的同时，另一个请求推进虚拟时钟越过旧前缀租约
+    r = client.post("/time/advance", json={"seconds": 200})
+    assert r.status_code == 200  # 快进请求未被批查阻塞
+    t.join(timeout=10)
+    assert not t.is_alive()
+    result = outcome["result"]
+    assert len(result.results) == 256
+    old_reasons = {
+        item.route.reason
+        for item in result.results
+        if item.source == OLD_ADDR and item.route is not None
+    }
+    # 整批共用一份快照：旧地址要么全部可达（快照在到期前），
+    # 要么全部 prefix_expired（快照在到期后），绝不混杂
+    if result.now >= 100:
+        assert old_reasons == {"prefix_expired"}
+        assert [p["uplink"] for p in result.advertised_prefixes] == ["new"]
+    else:
+        assert old_reasons == {None}
+        assert {p["uplink"] for p in result.advertised_prefixes} == {"old", "new"}
